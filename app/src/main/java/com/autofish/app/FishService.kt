@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -21,6 +22,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -47,6 +49,17 @@ class FishService : Service() {
     private var wm: WindowManager? = null
     private var overlay: View? = null
     private var tv: TextView? = null
+    private var bubble: TextView? = null
+    private var panel: LinearLayout? = null
+    private var lp: WindowManager.LayoutParams? = null
+    private var expanded = false
+    private var anchorEnd = false
+    private var bLeft = 0
+    private var bTop = 0
+    private var bSize = 0
+    private val cIdle = 0xB0555555.toInt()
+    private val cRun = 0xB000AA55.toInt()
+    private val cCal = 0xB0FF9800.toInt()
 
     private var screenW = 0
     private var screenH = 0
@@ -149,14 +162,79 @@ class FishService : Service() {
         )
     }
 
-    // ---------------- แถบลอย ----------------
+    // ---------------- แถบลอย (ปุ่มกลมเล็ก แตะเพื่อเปิด/ซ่อนแผงควบคุม ลากย้ายได้) ----------------
     private fun say(msg: String) {
         ui.post { tv?.text = msg }
     }
 
+    private fun setBubble(color: Int) {
+        ui.post { (bubble?.background as? GradientDrawable)?.setColor(color) }
+    }
+
+    private fun collapse() {
+        ui.post {
+            if (expanded) {
+                expanded = false
+                applyLayout()
+            }
+        }
+    }
+
+    private fun toggle() {
+        expanded = !expanded
+        anchorEnd = expanded && (bLeft + bSize / 2 > screenW / 2)
+        applyLayout()
+    }
+
+    /** เรียงปุ่มใหม่ (เรียกเฉพาะตอนเปิด/ปิดแผง ไม่เรียกระหว่างลาก) */
+    private fun applyLayout() {
+        val r = overlay as? LinearLayout ?: return
+        val pn = panel ?: return
+        val b = bubble ?: return
+        r.removeAllViews()
+        if (expanded) {
+            if (anchorEnd) {
+                r.addView(pn)
+                r.addView(b)
+            } else {
+                r.addView(b)
+                r.addView(pn)
+            }
+        } else {
+            r.addView(b)
+        }
+        updatePos()
+    }
+
+    private fun updatePos() {
+        val p = lp ?: return
+        val r = overlay ?: return
+        p.gravity = Gravity.TOP or (if (anchorEnd) Gravity.END else Gravity.START)
+        p.x = if (anchorEnd) screenW - bLeft - bSize else bLeft
+        p.y = bTop
+        wm?.updateViewLayout(r, p)
+    }
+
     private fun showOverlay() {
-        val box = LinearLayout(this).apply {
+        val dens = resources.displayMetrics.density
+        bSize = (44 * dens).toInt()
+        bLeft = screenW - bSize - (8 * dens).toInt()
+        bTop = (screenH * 0.25).toInt()
+
+        val bub = TextView(this).apply {
+            text = "🎣"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(bSize, bSize)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(cIdle)
+            }
+        }
+
+        val pnl = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(0xB0000000.toInt())
             setPadding(8, 4, 8, 4)
         }
@@ -168,10 +246,10 @@ class FishService : Service() {
             setPadding(24, 10, 24, 10)
             setOnClickListener { onClick() }
         }
-        box.addView(btn("▶") { h.post { startBot() } })
-        box.addView(btn("■") { h.post { stopBot() } })
-        box.addView(btn("วัด") { h.post { startCalib() } })
-        box.addView(btn("✕") { stopSelf() })
+        pnl.addView(btn("▶") { h.post { startBot() } })
+        pnl.addView(btn("■") { h.post { stopBot() } })
+        pnl.addView(btn("วัด") { h.post { startCalib() } })
+        pnl.addView(btn("✕") { stopSelf() })
         tv = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 12f
@@ -179,9 +257,52 @@ class FishService : Service() {
             setPadding(16, 0, 8, 0)
             gravity = Gravity.CENTER_VERTICAL
         }
-        box.addView(tv)
+        pnl.addView(tv)
 
-        val lp = WindowManager.LayoutParams(
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(bub)          // เริ่มต้นแสดงแค่ปุ่มกลม
+        }
+
+        bub.setOnTouchListener(object : View.OnTouchListener {
+            var downX = 0f
+            var downY = 0f
+            var startL = 0
+            var startT = 0
+            var moved = false
+
+            override fun onTouch(v: View, e: MotionEvent): Boolean {
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.rawX
+                        downY = e.rawY
+                        startL = bLeft
+                        startT = bTop
+                        moved = false
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - downX
+                        val dy = e.rawY - downY
+                        if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                        if (moved) {
+                            bLeft = (startL + dx).toInt().coerceIn(0, max(0, screenW - bSize))
+                            bTop = (startT + dy).toInt().coerceIn(0, max(0, screenH - bSize))
+                            updatePos()
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!moved) toggle()
+                        return true
+                    }
+                }
+                return false
+            }
+        })
+
+        val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -190,12 +311,16 @@ class FishService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 8
+            gravity = Gravity.TOP or Gravity.START
+            x = bLeft
+            y = bTop
         }
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        wm?.addView(box, lp)
-        overlay = box
+        wm?.addView(root, params)
+        lp = params
+        overlay = root
+        bubble = bub
+        panel = pnl
     }
 
     // ---------------- ควบคุมการแตะ ----------------
@@ -224,12 +349,15 @@ class FishService : Service() {
         st = St.WAIT
         deadline = now() + 1.5
         say("เริ่มทำงาน")
+        setBubble(cRun)
+        collapse()
     }
 
     private fun stopBot() {
         resetPlay()
         st = St.IDLE
         say("หยุดแล้ว")
+        setBubble(cIdle)
     }
 
     private fun startCast() {
@@ -342,6 +470,8 @@ class FishService : Service() {
         resetPlay()
         st = St.CAL_WAIT
         say("วัด: ตกปลาเอง รอมินิเกมขึ้น")
+        setBubble(cCal)
+        collapse()
     }
 
     private fun beginCal(t: Double) {
@@ -369,6 +499,7 @@ class FishService : Service() {
     private fun finishCal() {
         setHold(false)
         st = St.IDLE
+        setBubble(cIdle)
         val ah = ArrayList<Double>()
         val ar = ArrayList<Double>()
         for (k in 1 until switches.size) {
