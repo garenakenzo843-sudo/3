@@ -10,16 +10,18 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 
 /**
- * จำลองการ "แตะค้าง" ด้วยการต่อ stroke สั้น ๆ (SEG มิลลิวินาที) ไปเรื่อย ๆ
- * ปล่อย = ส่ง stroke สุดท้ายแบบ willContinue=false
- * มี watchdog: ถ้าระบบไม่ตอบกลับนานเกิน 400ms จะรีเซ็ตแล้วเริ่มใหม่ (กันค้างแล้ว "หยุดแตะ")
+ * วิธีแตะแบบใหม่ (ไม่ต่อ stroke สั้น ๆ แล้ว เพราะบนบางเครื่องถูกระบบยกเลิกเกือบครึ่ง):
+ *  - กดค้าง  = ส่ง stroke ยาว (20 วินาที) ครั้งเดียว นิ้วจึงกดต่อเนื่องจริง
+ *  - ปล่อย   = ส่งการแตะสั้น 1ms ที่จุดเดิม ซึ่งระบบจะยกเลิกการกดค้างให้ทันที
+ *             (dispatchGesture ยกเลิกท่าทางที่ค้างอยู่เสมอ)
+ *  - ง้างเบ็ด = holdFor(): กด 1 ครั้งตามเวลาที่กำหนดแล้วนิ้วยกเองตามธรรมชาติ
  */
 class TapService : AccessibilityService() {
 
     companion object {
         @Volatile
         var instance: TapService? = null
-        private const val SEG = 40L
+        private const val HOLD_MS = 20000L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -27,20 +29,20 @@ class TapService : AccessibilityService() {
     private var py = 400f
     @Volatile private var nx = 500f
     @Volatile private var ny = 400f
+    @Volatile private var rx = 500f
+    @Volatile private var ry = 400f
 
     @Volatile private var want = false
-    @Volatile private var active = false
-    private var ending = false
-    private var last: GestureDescription.StrokeDescription? = null
+    @Volatile private var down = false
     private var gen = 0
-    @Volatile private var lastDispatch = 0L
+    private var lastPress = 0L
 
     // ตัวนับไว้วินิจฉัย: ส่งสำเร็จ / ถูกยกเลิก / ถูกปฏิเสธ
     @Volatile var okCount = 0
     @Volatile var cancelCount = 0
     @Volatile var rejectCount = 0
 
-    val isDown: Boolean get() = active && !ending
+    val isDown: Boolean get() = down
 
     fun resetCounters() {
         okCount = 0
@@ -61,85 +63,80 @@ class TapService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
-    /** จุดใหม่จะมีผลตอนเริ่มแตะครั้งถัดไป (ไม่เปลี่ยนกลางการแตะค้าง) */
+    /** จุดกดค้าง/จุดแตะปล่อย (มีผลตอนเริ่มกดครั้งถัดไป) */
     fun setPoint(x: Float, y: Float) {
         nx = x
         ny = y
+        rx = x
+        ry = y
     }
 
     /** เรียกได้จากทุก thread, เรียกซ้ำทุกเฟรมได้ */
     fun setHold(hold: Boolean) {
-        if (hold == want && (!hold || active)) {
-            if (active && SystemClock.uptimeMillis() - lastDispatch > 400) {
-                main.post { recover() }
-            }
+        if (hold == want) {
+            if (hold && !down) main.post { if (want && !down) press() }   // นิ้วหลุด -> กดใหม่
             return
         }
         want = hold
-        main.post { if (want && !active) begin() }
+        main.post { if (want) press() else release() }
     }
 
-    private fun recover() {
-        if (!active || SystemClock.uptimeMillis() - lastDispatch <= 400) return
-        gen++
-        active = false
-        ending = false
-        if (want) begin()
+    /** ง้างเบ็ด: กดที่จุด (x,y) นาน ms มิลลิวินาที แล้วนิ้วยกเอง */
+    fun holdFor(x: Float, y: Float, ms: Long) {
+        main.post {
+            want = false
+            down = false
+            fire(x, y, ms) { }
+        }
     }
 
-    private fun path(): Path = Path().apply { moveTo(px, py) }
-
-    private fun begin() {
-        px = nx
-        py = ny
-        active = true
-        ending = false
-        send(GestureDescription.StrokeDescription(path(), 0, SEG, true))
-    }
-
-    private fun send(s: GestureDescription.StrokeDescription) {
-        last = s
+    private fun fire(x: Float, y: Float, dur: Long, onEnd: () -> Unit) {
         val g = ++gen
-        lastDispatch = SystemClock.uptimeMillis()
+        val p = Path().apply { moveTo(x, y) }
+        val s = GestureDescription.StrokeDescription(p, 0, dur, false)
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(s).build(),
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (g != gen) return
                     okCount++
-                    next()
+                    onEnd()
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
                     if (g != gen) return
                     cancelCount++
-                    active = false
-                    ending = false
-                    if (want) begin()
+                    onEnd()
                 }
             },
             main
         )
         if (!ok) {
             rejectCount++
-            active = false
-            ending = false
+            onEnd()
         }
     }
 
-    private fun next() {
-        if (ending) {                       // stroke สุดท้ายจบแล้ว = นิ้วยกแล้ว
-            active = false
-            ending = false
-            if (want) begin()
+    private fun press() {
+        if (down) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPress < 30) {                 // กันยิงถี่เกินไป
+            main.postDelayed({ if (want && !down) press() }, 30)
             return
         }
-        val prev = last ?: return
-        if (want) {
-            send(prev.continueStroke(path(), 0, SEG, true))
-        } else {
-            ending = true
-            send(prev.continueStroke(path(), 0, 1, false))
+        lastPress = now
+        px = nx
+        py = ny
+        down = true
+        fire(px, py, HOLD_MS) {
+            down = false
+            if (want) main.postDelayed({ if (want && !down) press() }, 30)
         }
+    }
+
+    private fun release() {
+        if (!down) return
+        down = false
+        fire(rx, ry, 1) { }      // แตะสั้นที่จุดเดิม = ยกเลิกการกดค้าง
     }
 }
