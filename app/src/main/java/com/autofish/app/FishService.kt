@@ -263,7 +263,9 @@ class FishService : Service() {
             setStroke((3 * dens).toInt(), cIdle)
         }
         val bub = ImageView(this).apply {
-            setImageResource(R.drawable.bubble)
+            // ใช้ getIdentifier เพื่อไม่ให้บิลด์ล้มถ้ายังไม่มีไฟล์ drawable/bubble
+            val bubbleRes = resources.getIdentifier("bubble", "drawable", packageName)
+            setImageResource(if (bubbleRes != 0) bubbleRes else android.R.drawable.ic_media_play)
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = LinearLayout.LayoutParams(bSize, bSize)
             alpha = 0.9f
