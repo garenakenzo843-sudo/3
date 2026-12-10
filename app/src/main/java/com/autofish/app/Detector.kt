@@ -5,7 +5,10 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-class Detection(val bar: Double, val width: Double, val fish: Double?)
+/** bar = NaN ถ้าหาหลอดขาวไม่เจอ (แต่ยังเห็นเส้นปลา) */
+class Detection(val bar: Double, val width: Double, val fish: Double?) {
+    val hasBar: Boolean get() = !bar.isNaN()
+}
 
 /** หาหลอดขาว (พิกเซลสว่าง) และเส้นปลา (สี RGB 67,75,91) ในแถบด้านล่างของจอ */
 object Detector {
@@ -55,7 +58,7 @@ object Detector {
                 last = i
             }
         }
-        if (first < 0 || last - first < max(10, (0.03 * h).toInt())) return null
+        val barOk = first >= 0 && last - first >= max(10, (0.03 * h).toInt())
 
         var sum = 0.0
         var cnt = 0
@@ -66,6 +69,11 @@ object Detector {
             }
         }
         val fish = if (cnt > 0) x0 + sum / cnt else null
-        return Detection(x0 + (first + last) / 2.0, (last - first).toDouble(), fish)
+        if (!barOk && fish == null) return null
+        return Detection(
+            if (barOk) x0 + (first + last) / 2.0 else Double.NaN,
+            if (barOk) (last - first).toDouble() else 0.0,
+            fish
+        )
     }
 }
