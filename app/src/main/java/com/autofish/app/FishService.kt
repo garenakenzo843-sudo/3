@@ -3,10 +3,13 @@ package com.autofish.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.GradientDrawable
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -23,11 +26,14 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ViewOutlineProvider
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -37,6 +43,11 @@ import kotlin.math.min
  * ทุกอย่างของ state machine ทำงานบน thread เดียว (handler h)
  */
 class FishService : Service() {
+
+    companion object {
+        @Volatile
+        var running = false
+    }
 
     private enum class St { IDLE, CASTING, WAIT, PLAY, COOL, CAL_WAIT, CAL_RUN }
 
@@ -49,7 +60,8 @@ class FishService : Service() {
     private var wm: WindowManager? = null
     private var overlay: View? = null
     private var tv: TextView? = null
-    private var bubble: TextView? = null
+    private var bubble: ImageView? = null
+    private var ring: GradientDrawable? = null
     private var panel: LinearLayout? = null
     private var lp: WindowManager.LayoutParams? = null
     private var expanded = false
@@ -57,9 +69,13 @@ class FishService : Service() {
     private var bLeft = 0
     private var bTop = 0
     private var bSize = 0
-    private val cIdle = 0xB0555555.toInt()
-    private val cRun = 0xB000AA55.toInt()
-    private val cCal = 0xB0FF9800.toInt()
+    private val cIdle = 0xFF9E9E9E.toInt()
+    private val cRun = 0xFF00C853.toInt()
+    private val cCal = 0xFFFF9800.toInt()
+    private var curW = 0
+    private var curH = 0
+    private var fx = 1f
+    private var fy = 0.25f
 
     private var screenW = 0
     private var screenH = 0
@@ -112,6 +128,8 @@ class FishService : Service() {
             }, h)
             setupCapture()
             showOverlay()
+            running = true
+            Toast.makeText(this, "ปุ่มรูปลอยอยู่ขอบจอด้านขวา (ลากย้ายได้)", Toast.LENGTH_LONG).show()
         }
         return START_NOT_STICKY
     }
@@ -121,8 +139,12 @@ class FishService : Service() {
         nm.createNotificationChannel(
             NotificationChannel("fish", "Auto Fish", NotificationManager.IMPORTANCE_LOW)
         )
+        val pi = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
         val n = Notification.Builder(this, "fish")
-            .setContentTitle("Auto Fish ทำงานอยู่")
+            .setContentTitle("Auto Fish ทำงานอยู่ (แตะเพื่อเปิดแอพ)")
+            .setContentIntent(pi)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -162,13 +184,13 @@ class FishService : Service() {
         )
     }
 
-    // ---------------- แถบลอย (ปุ่มกลมเล็ก แตะเพื่อเปิด/ซ่อนแผงควบคุม ลากย้ายได้) ----------------
+    // ---------------- ปุ่มลอย (รูป) แตะเพื่อเปิด/ซ่อนแผง ลากย้ายได้ ----------------
     private fun say(msg: String) {
         ui.post { tv?.text = msg }
     }
 
     private fun setBubble(color: Int) {
-        ui.post { (bubble?.background as? GradientDrawable)?.setColor(color) }
+        ui.post { ring?.setStroke((3 * resources.displayMetrics.density).toInt(), color) }
     }
 
     private fun collapse() {
@@ -182,11 +204,25 @@ class FishService : Service() {
 
     private fun toggle() {
         expanded = !expanded
-        anchorEnd = expanded && (bLeft + bSize / 2 > screenW / 2)
+        anchorEnd = expanded && (bLeft + bSize / 2 > curW / 2)
         applyLayout()
     }
 
-    /** เรียงปุ่มใหม่ (เรียกเฉพาะตอนเปิด/ปิดแผง ไม่เรียกระหว่างลาก) */
+    private fun refreshScreen() {
+        val wmgr = getSystemService(WINDOW_SERVICE) as WindowManager
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wmgr.defaultDisplay.getRealMetrics(dm)
+        curW = dm.widthPixels
+        curH = dm.heightPixels
+    }
+
+    private fun posFromFraction() {
+        bLeft = (fx * max(0, curW - bSize)).toInt()
+        bTop = (fy * max(0, curH - bSize)).toInt()
+    }
+
+    /** เรียงปุ่มใหม่ (เฉพาะตอนเปิด/ปิดแผง ไม่เรียกระหว่างลาก) */
     private fun applyLayout() {
         val r = overlay as? LinearLayout ?: return
         val pn = panel ?: return
@@ -210,27 +246,36 @@ class FishService : Service() {
         val p = lp ?: return
         val r = overlay ?: return
         p.gravity = Gravity.TOP or (if (anchorEnd) Gravity.END else Gravity.START)
-        p.x = if (anchorEnd) screenW - bLeft - bSize else bLeft
+        p.x = if (anchorEnd) curW - bLeft - bSize else bLeft
         p.y = bTop
         wm?.updateViewLayout(r, p)
     }
 
     private fun showOverlay() {
         val dens = resources.displayMetrics.density
-        bSize = (44 * dens).toInt()
-        bLeft = screenW - bSize - (8 * dens).toInt()
-        bTop = (screenH * 0.25).toInt()
+        refreshScreen()
+        bSize = (52 * dens).toInt()
+        posFromFraction()
 
-        val bub = TextView(this).apply {
-            text = "🎣"
-            textSize = 20f
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(bSize, bSize)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(cIdle)
-            }
+        val ringDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.TRANSPARENT)
+            setStroke((3 * dens).toInt(), cIdle)
         }
+        val bub = ImageView(this).apply {
+            setImageResource(R.drawable.bubble)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = LinearLayout.LayoutParams(bSize, bSize)
+            alpha = 0.9f
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
+            foreground = ringDrawable
+        }
+        ring = ringDrawable
 
         val pnl = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -262,7 +307,7 @@ class FishService : Service() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(bub)          // เริ่มต้นแสดงแค่ปุ่มกลม
+            addView(bub)          // เริ่มต้นแสดงแค่ปุ่มรูปกลม
         }
 
         bub.setOnTouchListener(object : View.OnTouchListener {
@@ -287,8 +332,12 @@ class FishService : Service() {
                         val dy = e.rawY - downY
                         if (abs(dx) > 10 || abs(dy) > 10) moved = true
                         if (moved) {
-                            bLeft = (startL + dx).toInt().coerceIn(0, max(0, screenW - bSize))
-                            bTop = (startT + dy).toInt().coerceIn(0, max(0, screenH - bSize))
+                            val maxX = max(0, curW - bSize)
+                            val maxY = max(0, curH - bSize)
+                            bLeft = (startL + dx).toInt().coerceIn(0, maxX)
+                            bTop = (startT + dy).toInt().coerceIn(0, maxY)
+                            fx = if (maxX > 0) bLeft.toFloat() / maxX else 0f
+                            fy = if (maxY > 0) bTop.toFloat() / maxY else 0f
                             updatePos()
                         }
                         return true
@@ -524,7 +573,19 @@ class FishService : Service() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        ui.post {
+            if (overlay != null) {
+                refreshScreen()
+                posFromFraction()
+                updatePos()
+            }
+        }
+    }
+
     override fun onDestroy() {
+        running = false
         try {
             h.removeCallbacksAndMessages(null)
             TapService.instance?.setHold(false)
