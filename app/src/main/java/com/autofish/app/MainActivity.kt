@@ -56,7 +56,7 @@ class MainActivity : Activity() {
                     "   (ถ้าเปิดไม่ได้: ตั้งค่า > แอป > Auto Fish > ⋮ > อนุญาตการตั้งค่าที่ถูกจำกัด)\n" +
                     "2) อนุญาตแสดงแถบลอย\n" +
                     "3) กด \"เริ่ม\" แล้วเลือกแชร์ \"ทั้งหน้าจอ\"\n" +
-                    "4) เปิด Roblox ถือเบ็ดไว้ จะเห็นปุ่มกลม 🎣 เล็ก ๆ (ลากย้ายได้) แตะเพื่อเปิดแผง แล้วกด ▶\n   แผงจะซ่อนเองหลังกด ▶ ปุ่มกลมเขียว = กำลังทำงาน, เทา = หยุด\n" +
+                    "4) เปิด Roblox ถือเบ็ดไว้ จะเห็นปุ่มรูปกลมที่ขอบจอขวา (ลากย้ายได้) แตะเพื่อเปิดแผง แล้วกด ▶\n   แผงจะซ่อนเองหลังกด ▶ ปุ่มกลมเขียว = กำลังทำงาน, เทา = หยุด\n" +
                     "5) ครั้งแรกของแต่ละเบ็ด: กด \"วัด\" แล้วตกปลาเองหนึ่งรอบ"
             )
         )
@@ -95,7 +95,9 @@ class MainActivity : Activity() {
     private fun refresh() {
         val a11y = if (TapService.instance != null) "✅" else "❌"
         val ov = if (Settings.canDrawOverlays(this)) "✅" else "❌"
-        status.text = "Accessibility: $a11y   แถบลอย: $ov\n" +
+        val svc = if (FishService.running) "✅" else "❌"
+        status.text = "Accessibility: $a11y   แถบลอย: $ov   บริการ: $svc\n" +
+            "(ถ้าปุ่มรูปหาย/บริการ ❌ ให้กดข้อ 3 เริ่มใหม่)\n" +
             "ฟิสิกส์ที่วัดได้: A_HOLD=${"%.2f".format(Cfg.aHold)}  A_REL=${"%.2f".format(Cfg.aRel)}"
     }
 
