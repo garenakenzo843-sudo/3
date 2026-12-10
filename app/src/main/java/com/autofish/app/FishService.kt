@@ -1,0 +1,409 @@
+package com.autofish.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * จับภาพหน้าจอ (MediaProjection) -> หาหลอด/ปลา -> คุมการแตะค้างผ่าน TapService
+ * ทุกอย่างของ state machine ทำงานบน thread เดียว (handler h)
+ */
+class FishService : Service() {
+
+    private enum class St { IDLE, CASTING, WAIT, PLAY, COOL, CAL_WAIT, CAL_RUN }
+
+    private var projection: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private lateinit var thread: HandlerThread
+    private lateinit var h: Handler
+    private val ui = Handler(Looper.getMainLooper())
+    private var wm: WindowManager? = null
+    private var overlay: View? = null
+    private var tv: TextView? = null
+
+    private var screenW = 0
+    private var screenH = 0
+
+    private var st = St.IDLE
+    private var deadline = 0.0
+    private var seen = 0
+    private var holdNow = false
+    private val barH = ArrayList<DoubleArray>()
+    private val fishH = ArrayList<DoubleArray>()
+    private var lostSince = -1.0
+    private var frames = 0
+    private var inside = 0
+    private var vmax = 0.0
+    private var t0 = 0.0
+    private var lastUi = 0.0
+    private var lastH = 1080
+
+    private val samples = ArrayList<DoubleArray>()
+    private val switches = ArrayList<DoubleArray>()
+    private var calStart = 0.0
+
+    private fun now() = System.nanoTime() / 1e9
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        Cfg.load(this)
+        thread = HandlerThread("fish-bot").also { it.start() }
+        h = Handler(thread.looper)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startFg()
+        val code = intent?.getIntExtra("code", 0) ?: 0
+        @Suppress("DEPRECATION")
+        val data = intent?.getParcelableExtra<Intent>("data")
+        if (data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (projection == null) {
+            val mpm = getSystemService(MediaProjectionManager::class.java)
+            projection = mpm.getMediaProjection(code, data)
+            projection?.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    stopSelf()
+                }
+            }, h)
+            setupCapture()
+            showOverlay()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startFg() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("fish", "Auto Fish", NotificationManager.IMPORTANCE_LOW)
+        )
+        val n = Notification.Builder(this, "fish")
+            .setContentTitle("Auto Fish ทำงานอยู่")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, n)
+        }
+    }
+
+    // ---------------- จับภาพหน้าจอ ----------------
+    private fun setupCapture() {
+        val wmgr = getSystemService(WINDOW_SERVICE) as WindowManager
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wmgr.defaultDisplay.getRealMetrics(dm)
+        screenW = max(dm.widthPixels, dm.heightPixels)   // เกมอยู่แนวนอนเสมอ
+        screenH = min(dm.widthPixels, dm.heightPixels)
+        val scale = min(1.0, 1280.0 / screenW)
+        val cw = (screenW * scale).toInt()
+        val ch = (screenH * scale).toInt()
+
+        val r = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 2)
+        r.setOnImageAvailableListener({ rd ->
+            val img = rd.acquireLatestImage()
+            if (img != null) {
+                try {
+                    onFrame(img)
+                } finally {
+                    img.close()
+                }
+            }
+        }, h)
+        reader = r
+        vd = projection?.createVirtualDisplay(
+            "fish", cw, ch, dm.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, h
+        )
+    }
+
+    // ---------------- แถบลอย ----------------
+    private fun say(msg: String) {
+        ui.post { tv?.text = msg }
+    }
+
+    private fun showOverlay() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(0xB0000000.toInt())
+            setPadding(8, 4, 8, 4)
+        }
+        fun btn(label: String, onClick: () -> Unit) = Button(this).apply {
+            text = label
+            textSize = 13f
+            minWidth = 0
+            minHeight = 0
+            setPadding(24, 10, 24, 10)
+            setOnClickListener { onClick() }
+        }
+        box.addView(btn("▶") { h.post { startBot() } })
+        box.addView(btn("■") { h.post { stopBot() } })
+        box.addView(btn("วัด") { h.post { startCalib() } })
+        box.addView(btn("✕") { stopSelf() })
+        tv = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            text = "พร้อม - กด ▶"
+            setPadding(16, 0, 8, 0)
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        box.addView(tv)
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = 8
+        }
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        wm?.addView(box, lp)
+        overlay = box
+    }
+
+    // ---------------- ควบคุมการแตะ ----------------
+    private fun setHold(v: Boolean) {
+        holdNow = v
+        TapService.instance?.setHold(v)
+    }
+
+    private fun resetPlay() {
+        h.removeCallbacksAndMessages(null)
+        setHold(false)
+        barH.clear()
+        fishH.clear()
+        lostSince = -1.0
+        seen = 0
+    }
+
+    private fun startBot() {
+        val tap = TapService.instance
+        if (tap == null) {
+            say("ยังไม่ได้เปิด Accessibility")
+            return
+        }
+        tap.setPoint(screenW * 0.5f, screenH * 0.35f)
+        resetPlay()
+        st = St.WAIT
+        deadline = now() + 1.5
+        say("เริ่มทำงาน")
+    }
+
+    private fun stopBot() {
+        resetPlay()
+        st = St.IDLE
+        say("หยุดแล้ว")
+    }
+
+    private fun startCast() {
+        st = St.CASTING
+        say("ง้างเบ็ด...")
+        setHold(true)
+        h.postDelayed({
+            setHold(false)
+            st = St.WAIT
+            deadline = now() + 60.0
+            seen = 0
+            say("รอปลากิน...")
+        }, (Cfg.castHold * 1000).toLong())
+    }
+
+    // ---------------- ประมวลผลทุกเฟรม ----------------
+    private fun onFrame(img: Image) {
+        if (st == St.IDLE || st == St.CASTING || st == St.COOL) return
+        val p = img.planes[0]
+        lastH = img.height
+        val d = Detector.detect(p.buffer, p.rowStride, p.pixelStride, img.width, img.height)
+        val t = now()
+        when (st) {
+            St.WAIT -> {
+                if (d != null) seen++ else seen = 0
+                if (seen >= 3) beginPlay(t) else if (t > deadline) startCast()
+            }
+            St.PLAY -> play(d, t)
+            St.CAL_WAIT -> {
+                if (d != null) seen++ else seen = 0
+                if (seen >= 3) beginCal(t)
+            }
+            St.CAL_RUN -> if (d != null) samples.add(doubleArrayOf(t - calStart, d.bar))
+            else -> {}
+        }
+    }
+
+    private fun beginPlay(t: Double) {
+        st = St.PLAY
+        barH.clear()
+        fishH.clear()
+        frames = 0
+        inside = 0
+        vmax = 0.0
+        t0 = t
+        lostSince = -1.0
+        say("มินิเกมเริ่ม")
+    }
+
+    private fun trim(l: ArrayList<DoubleArray>, t: Double) {
+        while (l.size > 2 && t - l[0][0] > 0.5) l.removeAt(0)
+    }
+
+    private fun play(d: Detection?, t: Double) {
+        if (d == null) {
+            if (lostSince < 0) lostSince = t
+            if (t - lostSince > 1.0) endPlay(t)
+            return
+        }
+        lostSince = -1.0
+        barH.add(doubleArrayOf(t, d.bar))
+        trim(barH, t)
+        if (d.fish != null) {
+            fishH.add(doubleArrayOf(t, d.fish))
+            trim(fishH, t)
+        }
+        if (fishH.isEmpty()) return
+
+        val ch = lastH.toDouble()
+        val b = Controller.fit(barH, Cfg.velWin)
+        val f = Controller.fit(fishH, Cfg.velWin)
+        val fx = f[0] + f[1] * (t - fishH.last()[0])
+        val hold = Controller.decide(
+            b[0], b[1], fx, f[1], holdNow,
+            Cfg.aHold * ch, Cfg.aRel * ch, Cfg.latency, 0.004 * ch
+        )
+        setHold(hold)
+
+        frames++
+        if (abs(fx - b[0]) <= d.width / 2) inside++
+        vmax = max(vmax, abs(b[1]))
+        if (t - lastUi > 0.25) {
+            lastUi = t
+            say("หลอด ${b[0].toInt()} | ปลา ${fx.toInt()} ${if (hold) "▶" else "◀"}")
+        }
+    }
+
+    private fun endPlay(t: Double) {
+        setHold(false)
+        st = St.COOL
+        val dur = t - t0 - 1.0
+        if (frames > 10 && dur > 0) {
+            val pct = inside * 100 / frames
+            val fps = (frames / dur).toInt()
+            val v = vmax / lastH
+            say("จบ: ปลาในหลอด $pct% | v≈${"%.1f".format(v)}/s | $fps fps")
+        } else {
+            say("จบ")
+        }
+        h.postDelayed({ startCast() }, 1500)
+    }
+
+    // ---------------- วัดฟิสิกส์ของเบ็ด ----------------
+    private fun startCalib() {
+        if (TapService.instance == null) {
+            say("ยังไม่ได้เปิด Accessibility")
+            return
+        }
+        TapService.instance?.setPoint(screenW * 0.5f, screenH * 0.35f)
+        resetPlay()
+        st = St.CAL_WAIT
+        say("วัด: ตกปลาเอง รอมินิเกมขึ้น")
+    }
+
+    private fun beginCal(t: Double) {
+        st = St.CAL_RUN
+        samples.clear()
+        switches.clear()
+        calStart = t
+        say("กำลังวัด... อย่าแตะจอ")
+        for (i in 0 until 12) {
+            h.postDelayed({
+                val s = i % 2 == 0
+                switches.add(doubleArrayOf(now() - calStart, if (s) 1.0 else 0.0))
+                setHold(s)
+            }, i * 350L)
+        }
+        h.postDelayed({ finishCal() }, 12 * 350L + 200L)
+    }
+
+    private fun velAt(t: Double): Double? {
+        val pts = samples.filter { abs(it[0] - t) <= 0.04 }
+        if (pts.size < 3) return null
+        return Controller.fit(pts, 1.0)[1]
+    }
+
+    private fun finishCal() {
+        setHold(false)
+        st = St.IDLE
+        val ah = ArrayList<Double>()
+        val ar = ArrayList<Double>()
+        for (k in 1 until switches.size) {
+            val ts = switches[k][0]
+            val isHold = switches[k][1] > 0.5
+            val v0 = velAt(ts + 0.02) ?: continue
+            val v1 = velAt(ts + 0.17) ?: continue
+            val a = (v1 - v0) / 0.15
+            if (isHold) ah.add(abs(a)) else ar.add(abs(a))
+        }
+        fun pct75(l: List<Double>): Double {
+            val s = l.sorted()
+            return s[min(s.size - 1, (s.size * 0.75).toInt())]
+        }
+        if (ah.size >= 2 && ar.size >= 2) {
+            Cfg.aHold = pct75(ah) / lastH
+            Cfg.aRel = pct75(ar) / lastH
+            Cfg.save(this)
+            say("วัดเสร็จ A=${"%.1f".format(Cfg.aHold)}/${"%.1f".format(Cfg.aRel)} กด ▶")
+        } else {
+            say("วัดไม่สำเร็จ (ข้อมูลไม่พอ) ลองใหม่")
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            h.removeCallbacksAndMessages(null)
+            TapService.instance?.setHold(false)
+            vd?.release()
+            reader?.close()
+            projection?.stop()
+            overlay?.let { wm?.removeView(it) }
+            thread.quitSafely()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+}
