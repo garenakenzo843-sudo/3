@@ -521,19 +521,23 @@ class FishService : Service() {
     }
 
     private fun startCast() {
+        val tap = TapService.instance
+        if (tap == null) {
+            st = St.IDLE
+            say("ยังไม่ได้เปิด Accessibility")
+            return
+        }
         st = St.CASTING
         say("ง้างเบ็ด...")
-        TapService.instance?.setPoint(
-            (Cfg.castFx * screenW).toFloat(), (Cfg.castFy * screenH).toFloat()
-        )
-        setHold(true)
+        val ms = (Cfg.castHold * 1000).toLong()
+        // กดที่ปุ่มง้างเบ็ดครั้งเดียวตามเวลาที่ตั้ง แล้วนิ้วยกเอง (ไม่ใช้วิธีต่อ stroke)
+        tap.holdFor((Cfg.castFx * screenW).toFloat(), (Cfg.castFy * screenH).toFloat(), ms)
         h.postDelayed({
-            setHold(false)
             st = St.WAIT
             deadline = now() + 60.0
             seen = 0
             say("รอปลากิน...")
-        }, (Cfg.castHold * 1000).toLong())
+        }, ms + 400)
     }
 
     // ---------------- ประมวลผลทุกเฟรม ----------------
@@ -554,7 +558,15 @@ class FishService : Service() {
                 if (hasBar) seen++ else seen = 0
                 if (seen >= 3) beginCal(t)
             }
-            St.CAL_RUN -> if (d != null && d.hasBar) samples.add(doubleArrayOf(t - calStart, d.bar))
+            St.CAL_RUN -> {
+                if (d != null && d.hasBar) {
+                    samples.add(doubleArrayOf(t - calStart, d.bar))
+                    lastCalSeen = t
+                } else if (t - lastCalSeen > 1.0) {
+                    h.removeCallbacksAndMessages(null)   // มินิเกมจบก่อนวัดครบ ใช้ข้อมูลเท่าที่มี
+                    finishCal()
+                }
+            }
             else -> {}
         }
     }
@@ -622,9 +634,11 @@ class FishService : Service() {
         val f = Controller.fit(fishH, Cfg.velWin)
         val bx = b[0] + b[1] * sinceBar
         val fx = f[0] + f[1] * (t - fishH.last()[0])
+        // เขตปลอดภัยกลางหลอด: ปลาคลาดจากกลางหลอดนิดหน่อยไม่ต้องรีบสลับ (ลดการกดรัว)
+        val margin = max(0.004 * ch, min(0.03 * ch, 0.25 * lastBarW / 2))
         var hold = Controller.decide(
             bx, b[1], fx, f[1], holdNow,
-            Cfg.aHold * ch, Cfg.aRel * ch, Cfg.latency, 0.004 * ch
+            Cfg.aHold * ch, Cfg.aRel * ch, Cfg.latency, margin
         )
         // ไม่สลับถี่กว่าที่ระบบแตะทำตามได้
         if (hold != holdNow && t - lastSwitch < Cfg.minDwell) hold = holdNow
@@ -730,11 +744,14 @@ class FishService : Service() {
         collapse()
     }
 
+    private var lastCalSeen = 0.0
+
     private fun beginCal(t: Double) {
         st = St.CAL_RUN
         samples.clear()
         switches.clear()
         calStart = t
+        lastCalSeen = t
         say("กำลังวัด... อย่าแตะจอ")
         for (i in 0 until 12) {
             h.postDelayed({
@@ -746,13 +763,43 @@ class FishService : Service() {
         h.postDelayed({ finishCal() }, 12 * 350L + 200L)
     }
 
-    private fun velAt(t: Double): Double? {
-        val pts = samples.filter { abs(it[0] - t) <= 0.04 }
-        if (pts.size < 3) return null
-        return Controller.fit(pts, 1.0)[1]
+    /** ประมาณความเร่ง a จาก x(t) ≈ c0 + c1*t + (a/2)*t^2 ด้วย least squares (ต้องมีอย่างน้อย 5 จุด) */
+    private fun fitAccel(pts: List<DoubleArray>): Double? {
+        if (pts.size < 5) return null
+        val tm = pts.sumOf { it[0] } / pts.size
+        val sm = DoubleArray(5)
+        val r = DoubleArray(3)
+        for (p in pts) {
+            val t = p[0] - tm
+            var pw = 1.0
+            for (k in 0..4) {
+                sm[k] += pw
+                if (k < 3) r[k] += p[1] * pw
+                pw *= t
+            }
+        }
+        val m = arrayOf(
+            doubleArrayOf(sm[0], sm[1], sm[2], r[0]),
+            doubleArrayOf(sm[1], sm[2], sm[3], r[1]),
+            doubleArrayOf(sm[2], sm[3], sm[4], r[2])
+        )
+        for (c in 0..2) {
+            var piv = c
+            for (rr in c + 1..2) if (abs(m[rr][c]) > abs(m[piv][c])) piv = rr
+            if (abs(m[piv][c]) < 1e-12) return null
+            val tmp = m[c]
+            m[c] = m[piv]
+            m[piv] = tmp
+            for (rr in c + 1..2) {
+                val f = m[rr][c] / m[c][c]
+                for (cc in c..3) m[rr][cc] -= f * m[c][cc]
+            }
+        }
+        return 2 * (m[2][3] / m[2][2])
     }
 
     private fun finishCal() {
+        if (st != St.CAL_RUN) return
         setHold(false)
         st = St.IDLE
         setBubble(cIdle)
@@ -761,22 +808,59 @@ class FishService : Service() {
         for (k in 1 until switches.size) {
             val ts = switches[k][0]
             val isHold = switches[k][1] > 0.5
-            val v0 = velAt(ts + 0.02) ?: continue
-            val v1 = velAt(ts + 0.17) ?: continue
-            val a = (v1 - v0) / 0.15
+            val pts = samples.filter { it[0] >= ts + 0.05 && it[0] <= ts + 0.34 }
+            val a = fitAccel(pts) ?: continue
             if (isHold) ah.add(abs(a)) else ar.add(abs(a))
         }
         fun pct75(l: List<Double>): Double {
             val s = l.sorted()
             return s[min(s.size - 1, (s.size * 0.75).toInt())]
         }
-        if (ah.size >= 2 && ar.size >= 2) {
+        val span = if (samples.isNotEmpty()) samples.last()[0] else 0.0
+        val fps = if (span > 0) (samples.size / span).toInt() else 0
+        val ok = ah.size >= 2 && ar.size >= 2
+        if (ok) {
             Cfg.aHold = pct75(ah) / lastH
             Cfg.aRel = pct75(ar) / lastH
             Cfg.save(this)
             say("วัดเสร็จ A=${"%.1f".format(Cfg.aHold)}/${"%.1f".format(Cfg.aRel)} กด ▶")
         } else {
-            say("วัดไม่สำเร็จ (ข้อมูลไม่พอ) ลองใหม่")
+            say(
+                "วัดไม่สำเร็จ: เก็บภาพได้ ${samples.size} จุด (~$fps fps) " +
+                    "ใช้ได้ กด${ah.size}/ปล่อย${ar.size} ลองใหม่"
+            )
+        }
+        writeCalLog(
+            "capH=$lastH ok=$ok fps=$fps usable_hold=${ah.size} usable_rel=${ar.size} " +
+                "aHold=${Cfg.aHold} aRel=${Cfg.aRel}"
+        )
+    }
+
+    private fun writeCalLog(header: String) {
+        try {
+            val sb = StringBuilder("# ").append(header).append('\n')
+            for (w in switches) {
+                sb.append(String.format(Locale.US, "S,%.3f,%d\n", w[0], w[1].toInt()))
+            }
+            for (p in samples) {
+                sb.append(String.format(Locale.US, "B,%.3f,%.1f\n", p[0], p[1]))
+            }
+            val bytes = sb.toString().toByteArray()
+            val name = "autofish_cal.csv"
+            if (Build.VERSION.SDK_INT >= 29) {
+                val uriBase = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                contentResolver.delete(uriBase, "${MediaStore.MediaColumns.DISPLAY_NAME}=?", arrayOf(name))
+                val cv = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Download")
+                }
+                val uri = contentResolver.insert(uriBase, cv)
+                if (uri != null) contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            } else {
+                java.io.File(getExternalFilesDir(null), name).writeBytes(bytes)
+            }
+        } catch (_: Exception) {
         }
     }
 
