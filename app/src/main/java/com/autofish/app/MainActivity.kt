@@ -22,6 +22,7 @@ class MainActivity : Activity() {
     private lateinit var fCast: EditText
     private lateinit var fLat: EditText
     private lateinit var fWin: EditText
+    private lateinit var fMin: EditText
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,6 +58,7 @@ class MainActivity : Activity() {
                     "2) อนุญาตแสดงแถบลอย\n" +
                     "3) กด \"เริ่ม\" แล้วเลือกแชร์ \"ทั้งหน้าจอ\"\n" +
                     "4) เปิด Roblox ถือเบ็ดไว้ จะเห็นปุ่มรูปกลมที่ขอบจอขวา (ลากย้ายได้) แตะเพื่อเปิดแผง แล้วกด ▶\n   แผงจะซ่อนเองหลังกด ▶ ปุ่มกลมเขียว = กำลังทำงาน, เทา = หยุด\n" +
+                    "   ปุ่ม \"ตั้งง้าง\" บนแผง: กดแล้วลากวงแดงไปวางทับปุ่มง้างเบ็ดจริงของเกม แล้วกด ✓ล็อก (ทำครั้งเดียว)\n" +
                     "5) ครั้งแรกของแต่ละเบ็ด: กด \"วัด\" แล้วตกปลาเองหนึ่งรอบ"
             )
         )
@@ -82,6 +84,9 @@ class MainActivity : Activity() {
         col.addView(label("หน้าต่างวัดความเร็ว (วินาที) - หลอดสั่น ให้เพิ่มเป็น 0.08"))
         fWin = field(Cfg.velWin)
         col.addView(fWin)
+        col.addView(label("เวลาขั้นต่ำก่อนสลับกด/ปล่อย (วินาที) - ถ้ากด/ปล่อยรัวเกินไปให้เพิ่มเป็น 0.10"))
+        fMin = field(Cfg.minDwell)
+        col.addView(fMin)
         col.addView(button("บันทึกการตั้งค่า") { save() })
 
         setContentView(ScrollView(this).apply { addView(col) })
@@ -105,6 +110,7 @@ class MainActivity : Activity() {
         fCast.text.toString().toDoubleOrNull()?.let { Cfg.castHold = it }
         fLat.text.toString().toDoubleOrNull()?.let { Cfg.latency = it }
         fWin.text.toString().toDoubleOrNull()?.let { Cfg.velWin = it }
+        fMin.text.toString().toDoubleOrNull()?.let { Cfg.minDwell = it }
         Cfg.save(this)
         Toast.makeText(this, "บันทึกแล้ว", Toast.LENGTH_SHORT).show()
     }
