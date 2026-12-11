@@ -103,6 +103,13 @@ class FishService : Service() {
 
     private var st = St.IDLE
     private var deadline = 0.0
+    private var lastFrameT = 0.0
+    private val waitTimeout = Runnable {
+        if (st == St.WAIT) {
+            if (now() - lastFrameT > 3.0) say("ไม่ได้รับภาพหน้าจอ (หน้าจอนิ่ง?) แต่ยังง้างเบ็ดต่อ")
+            startCast()
+        }
+    }
     private var seen = 0
     private var holdNow = false
     private val barH = ArrayList<DoubleArray>()
@@ -519,6 +526,12 @@ class FishService : Service() {
         seen = 0
     }
 
+    /** ตั้งเวลาง้างเบ็ดด้วย timer (เดิมเช็กตอนมีภาพเข้า ซึ่งถ้าหน้าจอนิ่งจะไม่เคยง้าง) */
+    private fun armWait(sec: Double) {
+        h.removeCallbacks(waitTimeout)
+        h.postDelayed(waitTimeout, (sec * 1000).toLong())
+    }
+
     private fun startBot() {
         val tap = TapService.instance
         if (tap == null) {
@@ -529,8 +542,11 @@ class FishService : Service() {
         ui.post { hideMarker(true) }
         resetPlay()
         st = St.WAIT
-        deadline = now() + 1.5
+        armWait(1.5)
         say("เริ่มทำงาน")
+        ui.post {
+            Toast.makeText(this, "เริ่มแล้ว จะง้างเบ็ดใน 1.5 วินาที", Toast.LENGTH_SHORT).show()
+        }
         setBubble(cRun)
         collapse()
     }
@@ -552,7 +568,7 @@ class FishService : Service() {
         say("ง้างเบ็ด...")
         castNow {
             st = St.WAIT
-            deadline = now() + 60.0
+            armWait(60.0)
             seen = 0
             say("รอปลากิน...")
         }
@@ -647,6 +663,7 @@ class FishService : Service() {
 
     // ---------------- ประมวลผลทุกเฟรม ----------------
     private fun onFrame(img: Image) {
+        lastFrameT = now()
         if (st == St.IDLE || st == St.CASTING || st == St.COOL) return
         val p = img.planes[0]
         lastH = img.height
@@ -658,7 +675,7 @@ class FishService : Service() {
         when (st) {
             St.WAIT -> {
                 if (hasBar) seen++ else seen = 0
-                if (seen >= 3) beginPlay(t) else if (t > deadline) startCast()
+                if (seen >= 3) beginPlay(t)
             }
             St.PLAY -> play(d, t)
             St.CAL_WAIT -> {
@@ -679,6 +696,7 @@ class FishService : Service() {
     }
 
     private fun beginPlay(t: Double) {
+        h.removeCallbacks(waitTimeout)
         st = St.PLAY
         barH.clear()
         fishH.clear()
