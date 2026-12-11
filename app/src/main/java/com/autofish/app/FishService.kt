@@ -75,6 +75,7 @@ class FishService : Service() {
     private var allFrames = 0
     private var lastBarW = 0.0
     private var noBarSince = -1.0
+    private var noFishSince = -1.0
     private var trkL = Double.NaN
     private var trkR = Double.NaN
     private var obsMinLeft = Double.POSITIVE_INFINITY
@@ -215,6 +216,10 @@ class FishService : Service() {
     // ---------------- ปุ่มลอย (รูป) แตะเพื่อเปิด/ซ่อนแผง ลากย้ายได้ ----------------
     private fun say(msg: String) {
         ui.post { tv?.text = msg }
+    }
+
+    private fun toast(msg: String) {
+        ui.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
     }
 
     private fun setBubble(color: Int) {
@@ -566,6 +571,7 @@ class FishService : Service() {
         }
         st = St.CASTING
         say("ง้างเบ็ด...")
+        toast("ง้างเบ็ด")
         castNow {
             st = St.WAIT
             armWait(60.0)
@@ -672,14 +678,16 @@ class FishService : Service() {
         )
         val t = now()
         val hasBar = d != null && d.hasBar
+        // มินิเกมจริงต้องเห็นทั้งหลอดและเส้นปลา (กันของสีขาวอื่นบนจอ เช่นปุ่ม UI ทำให้เข้าใจผิดว่าเป็นหลอด)
+        val isGame = hasBar && d?.fish != null
         when (st) {
             St.WAIT -> {
-                if (hasBar) seen++ else seen = 0
+                if (isGame) seen++ else seen = 0
                 if (seen >= 3) beginPlay(t)
             }
             St.PLAY -> play(d, t)
             St.CAL_WAIT -> {
-                if (hasBar) seen++ else seen = 0
+                if (isGame) seen++ else seen = 0
                 if (seen >= 3) beginCal(t)
             }
             St.CAL_RUN -> {
@@ -707,6 +715,7 @@ class FishService : Service() {
         t0 = t
         lostSince = -1.0
         noBarSince = -1.0
+        noFishSince = -1.0
         trkL = Double.NaN
         trkR = Double.NaN
         obsMinLeft = Double.POSITIVE_INFINITY
@@ -717,6 +726,7 @@ class FishService : Service() {
         barMiss = 0
         allFrames = 0
         lastBarW = 0.0
+        toast("เจอมินิเกม")
         TapService.instance?.resetCounters()
         TapService.instance?.setPoint(screenW * 0.5f, screenH * 0.35f)
         say("มินิเกมเริ่ม")
@@ -735,6 +745,15 @@ class FishService : Service() {
         }
         lostSince = -1.0
         allFrames++
+        if (d.fish == null) {
+            if (noFishSince < 0) noFishSince = t
+            if (t - noFishSince > 1.5) {
+                endPlay(t)
+                return
+            }
+        } else {
+            noFishSince = -1.0
+        }
         if (d.hasBar) {
             noBarSince = -1.0
             barH.add(doubleArrayOf(t, d.bar))
