@@ -75,6 +75,11 @@ class FishService : Service() {
     private var allFrames = 0
     private var lastBarW = 0.0
     private var noBarSince = -1.0
+    private var trkL = Double.NaN
+    private var trkR = Double.NaN
+    private var obsMinLeft = Double.POSITIVE_INFINITY
+    private var obsMaxRight = Double.NEGATIVE_INFINITY
+    private var edgeMode = 0          // -1 = ปลาอยู่โซนซ้ายสุด (ปล่อยค้าง), +1 = โซนขวาสุด (กดค้าง)
     private val playLog = ArrayList<DoubleArray>()
     private var switchCount = 0
     private var ring: GradientDrawable? = null
@@ -299,12 +304,17 @@ class FishService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = mLeft
             y = mTop
+            if (Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         v.setOnTouchListener(object : View.OnTouchListener {
             var downX = 0f
@@ -336,6 +346,14 @@ class FishService : Service() {
         wm?.addView(v, params)
         marker = v
         markerLp = params
+        // ให้วงแดงอยู่ที่พิกัดจริงบนจอตรงกับที่บันทึกไว้
+        correctToScreen(
+            v, params,
+            (Cfg.castFx * curW).toInt(), (Cfg.castFy * curH).toInt()
+        ) {
+            mLeft = params.x
+            mTop = params.y
+        }
         setBtn?.text = "✓ล็อก"
         say("ลากวงแดงไปวางบนปุ่มง้างเบ็ด แล้วกด ✓ล็อก")
     }
@@ -343,8 +361,10 @@ class FishService : Service() {
     private fun hideMarker(save: Boolean) {
         val v = marker ?: return
         if (save && curW > 0 && curH > 0) {
-            Cfg.castFx = (mLeft + mSize / 2.0) / curW
-            Cfg.castFy = (mTop + mSize / 2.0) / curH
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            Cfg.castFx = (loc[0] + v.width / 2.0) / curW
+            Cfg.castFy = (loc[1] + v.height / 2.0) / curH
             Cfg.save(this)
             say("บันทึกตำแหน่งปุ่มง้างแล้ว")
         }
@@ -402,6 +422,7 @@ class FishService : Service() {
         val setB = btn("ตั้งง้าง") { toggleMarker() }
         setBtn = setB
         pnl.addView(setB)
+        pnl.addView(btn("ลองง้าง") { h.post { testCast() } })
         pnl.addView(btn("วัด") { h.post { startCalib() } })
         pnl.addView(btn("✕") { stopSelf() })
         tv = TextView(this).apply {
@@ -489,6 +510,7 @@ class FishService : Service() {
     }
 
     private fun resetPlay() {
+        Detector.reset()
         h.removeCallbacksAndMessages(null)
         setHold(false)
         barH.clear()
@@ -521,23 +543,106 @@ class FishService : Service() {
     }
 
     private fun startCast() {
-        val tap = TapService.instance
-        if (tap == null) {
+        if (TapService.instance == null) {
             st = St.IDLE
             say("ยังไม่ได้เปิด Accessibility")
             return
         }
         st = St.CASTING
         say("ง้างเบ็ด...")
-        val ms = (Cfg.castHold * 1000).toLong()
-        // กดที่ปุ่มง้างเบ็ดครั้งเดียวตามเวลาที่ตั้ง แล้วนิ้วยกเอง (ไม่ใช้วิธีต่อ stroke)
-        tap.holdFor((Cfg.castFx * screenW).toFloat(), (Cfg.castFy * screenH).toFloat(), ms)
-        h.postDelayed({
+        castNow {
             st = St.WAIT
             deadline = now() + 60.0
             seen = 0
             say("รอปลากิน...")
-        }, ms + 400)
+        }
+    }
+
+    /** โชว์จุดแดงตรงที่จะกด 0.6 วิ แล้วกดค้างตามเวลาที่ตั้ง (นิ้วยกเอง) เสร็จแล้วเรียก done */
+    private fun castNow(done: () -> Unit) {
+        val tap = TapService.instance ?: return
+        val x = (Cfg.castFx * screenW).toInt()
+        val y = (Cfg.castFy * screenH).toInt()
+        val ms = (Cfg.castHold * 1000).toLong()
+        flashDot(x, y, 600)
+        h.postDelayed({ tap.holdFor(x.toFloat(), y.toFloat(), ms) }, 700)
+        h.postDelayed({ done() }, 700 + ms + 400)
+    }
+
+    /** ปุ่ม ลองง้าง: ทดสอบกดปุ่มง้างหนึ่งครั้งโดยไม่เริ่มบอท */
+    private fun testCast() {
+        if (TapService.instance == null) {
+            say("ยังไม่ได้เปิด Accessibility")
+            return
+        }
+        resetPlay()
+        st = St.IDLE
+        say("ลองง้าง: ดูว่าจุดแดงตรงปุ่มไหม")
+        collapse()
+        castNow { say("ลองง้างเสร็จ") }
+    }
+
+    /** ขยับ view ให้กึ่งกลางอยู่ที่พิกัดจริงบนจอ (ชดเชยรอยบาก/แถบระบบที่ทำให้พิกัดหน้าต่างเลื่อน) */
+    private fun correctToScreen(
+        v: View, p: WindowManager.LayoutParams, wantCx: Int, wantCy: Int, onFixed: () -> Unit
+    ) {
+        v.post {
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            val dx = (wantCx - v.width / 2) - loc[0]
+            val dy = (wantCy - v.height / 2) - loc[1]
+            if (dx != 0 || dy != 0) {
+                p.x += dx
+                p.y += dy
+                try {
+                    wm?.updateViewLayout(v, p)
+                } catch (_: Exception) {
+                }
+            }
+            onFixed()
+        }
+    }
+
+    private fun flashDot(cx: Int, cy: Int, ms: Long) {
+        ui.post {
+            val dens = resources.displayMetrics.density
+            val d = (28 * dens).toInt()
+            val v = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(0xFFFF1744.toInt())
+                }
+            }
+            val p = WindowManager.LayoutParams(
+                d, d,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = cx - d / 2
+                y = cy - d / 2
+                alpha = 0.6f
+                if (Build.VERSION.SDK_INT >= 28) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            try {
+                wm?.addView(v, p)
+                correctToScreen(v, p, cx, cy) {}
+                ui.postDelayed({
+                    try {
+                        wm?.removeView(v)
+                    } catch (_: Exception) {
+                    }
+                }, ms)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     // ---------------- ประมวลผลทุกเฟรม ----------------
@@ -545,7 +650,9 @@ class FishService : Service() {
         if (st == St.IDLE || st == St.CASTING || st == St.COOL) return
         val p = img.planes[0]
         lastH = img.height
-        val d = Detector.detect(p.buffer, p.rowStride, p.pixelStride, img.width, img.height)
+        val d = Detector.detect(
+            p.buffer, p.rowStride, p.pixelStride, img.width, img.height, st == St.PLAY
+        )
         val t = now()
         val hasBar = d != null && d.hasBar
         when (st) {
@@ -582,6 +689,11 @@ class FishService : Service() {
         t0 = t
         lostSince = -1.0
         noBarSince = -1.0
+        trkL = Double.NaN
+        trkR = Double.NaN
+        obsMinLeft = Double.POSITIVE_INFINITY
+        obsMaxRight = Double.NEGATIVE_INFINITY
+        edgeMode = 0
         lastSwitch = t
         switchCount = 0
         barMiss = 0
@@ -610,6 +722,15 @@ class FishService : Service() {
             barH.add(doubleArrayOf(t, d.bar))
             trim(barH, t)
             lastBarW = d.width
+            obsMinLeft = min(obsMinLeft, d.bar - d.width / 2)
+            obsMaxRight = max(obsMaxRight, d.bar + d.width / 2)
+            if (!d.trackL.isNaN() && !d.trackR.isNaN()) {
+                val len = d.trackR - d.trackL
+                if (len >= 0.5 * lastH && len <= 1.0 * lastH) {     // ตรวจว่าเป็นความยาวรางที่สมเหตุสมผล
+                    trkL = d.trackL
+                    trkR = d.trackR
+                }
+            }
         } else {
             barMiss++                           // หลอดขาวหาย แต่ยังเห็นเส้นปลา -> คุมต่อด้วยค่าประมาณ
             if (noBarSince < 0) noBarSince = t
@@ -636,10 +757,38 @@ class FishService : Service() {
         val fx = f[0] + f[1] * (t - fishH.last()[0])
         // เขตปลอดภัยกลางหลอด: ปลาคลาดจากกลางหลอดนิดหน่อยไม่ต้องรีบสลับ (ลดการกดรัว)
         val margin = max(0.004 * ch, min(0.03 * ch, 0.25 * lastBarW / 2))
-        var hold = Controller.decide(
-            bx, b[1], fx, f[1], holdNow,
-            Cfg.aHold * ch, Cfg.aRel * ch, Cfg.latency, margin
-        )
+        // โซนขอบราง: ถ้าดันหลอดไปสุดทางแล้วปลายังอยู่ในหลอดแน่ ๆ -> ค้างทางนั้นเลย ไม่ต้องกด/ปล่อยรัว
+        val w = lastBarW
+        if (w > 0 && !trkL.isNaN() && !trkR.isNaN()) {
+            val tl = min(trkL, obsMinLeft)               // ใช้ค่าที่ปลอดภัยกว่า (ขอบรางกว้างกว่าที่เห็น)
+            val tr = max(trkR, obsMaxRight)
+            val safety = max(0.012 * ch, 0.35 * w)       // โซนขอบ = 65% ของความกว้างหลอดนับจากขอบราง (ทดสอบจำลองแล้วสลับน้อยลงโดยปลาไม่หลุดเพิ่ม)
+            val lz0 = tl + w - safety                    // หลอดชิดซ้ายสุดครอบถึงตรงนี้
+            val rz0 = tr - w + safety                    // หลอดชิดขวาสุดครอบตั้งแต่ตรงนี้
+            if (lz0 > tl + 0.2 * w && lz0 < rz0) {
+                val fp = fx + f[1] * 0.25                // ปลาในอีก 0.25 วิ
+                val hy = 0.05 * w
+                val lz = lz0 + (if (edgeMode == -1) hy else 0.0)
+                val rz = rz0 - (if (edgeMode == 1) hy else 0.0)
+                edgeMode = when {
+                    fx <= lz && fp <= lz -> -1
+                    fx >= rz && fp >= rz -> 1
+                    else -> 0
+                }
+            } else {
+                edgeMode = 0
+            }
+        } else {
+            edgeMode = 0
+        }
+        var hold = when (edgeMode) {
+            -1 -> false
+            1 -> true
+            else -> Controller.decide(
+                bx, b[1], fx, f[1], holdNow,
+                Cfg.aHold * ch, Cfg.aRel * ch, Cfg.latency, margin
+            )
+        }
         // ไม่สลับถี่กว่าที่ระบบแตะทำตามได้
         if (hold != holdNow && t - lastSwitch < Cfg.minDwell) hold = holdNow
         if (hold != holdNow) {
@@ -657,7 +806,8 @@ class FishService : Service() {
                     t - t0, bx, b[1], fx, f[1],
                     if (hold) 1.0 else 0.0,
                     if (TapService.instance?.isDown == true) 1.0 else 0.0,
-                    if (d.hasBar) 1.0 else 0.0
+                    if (d.hasBar) 1.0 else 0.0,
+                    edgeMode.toDouble()
                 )
             )
         }
@@ -670,6 +820,7 @@ class FishService : Service() {
     private fun endPlay(t: Double) {
         setHold(false)
         st = St.COOL
+        Detector.reset()
         val dur = t - t0 - 1.0
         val tap = TapService.instance
         val ok = tap?.okCount ?: 0
@@ -691,7 +842,8 @@ class FishService : Service() {
         writeLog(
             "capH=$lastH aHold=${Cfg.aHold} aRel=${Cfg.aRel} latency=${Cfg.latency} " +
                 "velWin=${Cfg.velWin} minDwell=${Cfg.minDwell} frames=$allFrames barMiss=$barMiss " +
-                "tap_ok=$ok tap_cancel=$cancel tap_reject=$reject"
+                "tap_ok=$ok tap_cancel=$cancel tap_reject=$reject " +
+                "trkL=$trkL trkR=$trkR obsL=$obsMinLeft obsR=$obsMaxRight barW=$lastBarW"
         )
         h.postDelayed({ startCast() }, 1500)
     }
@@ -702,12 +854,12 @@ class FishService : Service() {
         try {
             val sb = StringBuilder()
             sb.append("# ").append(header).append('\n')
-            sb.append("t,bar,bar_v,fish,fish_v,hold_cmd,touch_down,bar_seen\n")
+            sb.append("t,bar,bar_v,fish,fish_v,hold_cmd,touch_down,bar_seen,edge\n")
             for (r in playLog) {
                 sb.append(
                     String.format(
-                        Locale.US, "%.3f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d\n",
-                        r[0], r[1], r[2], r[3], r[4], r[5].toInt(), r[6].toInt(), r[7].toInt()
+                        Locale.US, "%.3f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d\n",
+                        r[0], r[1], r[2], r[3], r[4], r[5].toInt(), r[6].toInt(), r[7].toInt(), r[8].toInt()
                     )
                 )
             }
